@@ -1,0 +1,91 @@
+# PTT coordination server
+
+Coordination and relay server for [Mesh PTT](https://github.com/johnmeissner/ptt-custom), the
+peer-to-peer push-to-talk app. Phones work without it on a local network; with it they reach
+each other anywhere, through NAT, and across federated servers.
+
+What it does:
+
+- **Relays** encrypted frames between phones that can't reach each other directly (one
+  namespace per mesh, identified by a network ID derived from the mesh key).
+- **Presence**: tells each phone who else is reachable (here and on federated servers).
+- **NAT traversal**: tells phones their public UDP address so private calls can go direct.
+- **Announce cache**: newcomers immediately learn every phone's identity and current prekey.
+- **Store and forward**: keeps private messages for offline phones (default 24 h).
+- **Federation**: servers sharing a secret link up, share connected phones, route between each
+  other and gossip each other's addresses, so the server mesh fills itself in and heals. Phones
+  get the list of federated servers as fallbacks.
+- **Battery-friendly keepalive**: the server sends the WebSocket pings (default every 240 s), so
+  phones need no timers of their own and can sleep.
+
+It never holds a mesh or talkgroup key: it sees routing headers and ciphertext only. Phones
+authenticate with their identity key (Ed25519 challenge). Go standard library only.
+
+## Run with Docker Compose
+
+```
+git clone https://github.com/johnmeissner/ptt-coord-server && cd ptt-coord-server
+cp .env.example .env      # set DOMAIN, LETSENCRYPT_EMAIL, CLOUDFLARE_API_TOKEN, SERVER_ID, PUBLIC_URL, FED_*
+docker compose up -d
+```
+
+The `certbot` container gets and renews a Let's Encrypt certificate for `DOMAIN` with a
+Cloudflare DNS challenge (the API token stays in `.env`), and the server picks up renewals
+without a restart. Open **443/tcp** (HTTPS/WebSocket) and **7480/udp** (address discovery for
+NAT traversal).
+
+The image is published as `ghcr.io/johnmeissner/ptt-coord-server` (`:latest` and
+`:<version>`), and every release also has plain binaries for Linux, Windows and macOS.
+
+Behind a TLS-terminating reverse proxy, leave `TLS_CERT` empty (plain HTTP) and make sure the
+proxy passes WebSocket upgrades on `/v1/ws` and `/v1/fed` and doesn't time out idle connections
+sooner than `PING_INTERVAL`.
+
+## Configuration (environment)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LISTEN` | `:443` | HTTPS (or HTTP) listen address. |
+| `TLS_CERT`, `TLS_KEY` | – | Certificate files (reloaded when renewed). Empty = plain HTTP. |
+| `UDP_LISTEN` | `:7480` | UDP address reflector for NAT traversal. |
+| `UDP_PUBLIC_PORT` | port of `UDP_LISTEN` | UDP port to tell phones, if mapped differently. |
+| `SERVER_ID` | hostname | Unique name in the federation. |
+| `PUBLIC_URL` | – | `https://name` other servers and phones use to reach this one. |
+| `FED_SECRET` | – | Shared by all federated servers. Empty = standalone. |
+| `FED_PEERS` | – | Other servers' URLs (comma separated). One is enough; the rest is learned. |
+| `FED_INSECURE` | `false` | Accept self-signed certificates on federation links. |
+| `ACCESS_TOKEN` | – | If set, phones must present it (app: server entry → Access token). Also protects `/v1/stats`. |
+| `ALLOWED_NETWORKS` | – | Only serve these network IDs (32 hex digits; shown in the app under Mesh key). |
+| `PING_INTERVAL` | `240` | Seconds between keepalive pings to phones. Longer saves battery; keep it below the shortest NAT/firewall TCP idle timeout your phones see. |
+| `STORE_TTL` | `24h` | How long messages for offline phones are kept. |
+| `STORE_MAX` | `200` | Stored messages per offline phone. |
+| `ANNOUNCE_TTL` | `48h` | How long announces of departed phones are cached. |
+| `VERBOSE` | `false` | Log federation dial errors. |
+
+Endpoints: `/v1/ws` (phones), `/v1/fed` (servers), `/v1/ping` (latency probe), `/healthz`,
+`/v1/stats` (counts only).
+
+## Federation example
+
+Three servers, each with the same `FED_SECRET`:
+
+```
+ptt1: PUBLIC_URL=https://ptt1.radiomesh.me
+ptt2: PUBLIC_URL=https://ptt2.radiomesh.me  FED_PEERS=https://ptt1.radiomesh.me
+ptt3: PUBLIC_URL=https://ptt3.radiomesh.me  FED_PEERS=https://ptt2.radiomesh.me
+```
+
+ptt3 learns about ptt1 through ptt2 and links with it directly. Add a fourth server later with
+any one of them in `FED_PEERS`, and nothing else changes. A phone on ptt1 talks to a phone on
+ptt3, private messages wait on whichever server the sender used until the recipient shows up
+anywhere in the federation, and phones learn all servers as fallbacks.
+
+## Protocol
+
+See [PROTOCOL.md](PROTOCOL.md).
+
+## Releases
+
+Every push to `main` runs the tests (`go test -race`), builds the binaries and the multi-arch
+Docker image, and publishes a GitHub Release with the commits since the previous release as
+release notes.

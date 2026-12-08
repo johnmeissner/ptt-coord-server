@@ -1,0 +1,4 @@
+.env
+letsencrypt/
+/ptt-coord-server
+dist/

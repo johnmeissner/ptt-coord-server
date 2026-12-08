@@ -1,0 +1,257 @@
+// ptt-coord-server: coordination and relay server for the Radiomesh mesh PTT app.
+//
+// Phones connect over HTTPS (WebSocket /v1/ws). The server authenticates each phone's identity
+// key, keeps one namespace per mesh network ID, relays encrypted frames between phones that
+// can't reach each other directly, tells phones their public UDP address (for NAT hole
+// punching), caches announces, stores messages for offline phones and federates with other
+// coordination servers. It never holds a mesh or talkgroup key.
+package main
+
+import (
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+var version = "dev"
+
+type Config struct {
+	Listen       string
+	TLSCert      string
+	TLSKey       string
+	UDPListen    string
+	UDPPort      int
+	ServerID     string
+	PublicURL    string
+	FedPeers     []string
+	FedSecret    string
+	FedInsecure  bool
+	AccessToken  string
+	AllowedNets  map[ID16]bool
+	PingInterval time.Duration
+	StoreTTL     time.Duration
+	StoreMax     int
+	AnnounceTTL  time.Duration
+	Verbose      bool
+}
+
+func env(k, def string) string {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		return v
+	}
+	return def
+}
+
+func envDur(k string, def time.Duration) time.Duration {
+	v := env(k, "")
+	if v == "" {
+		return def
+	}
+	if n, err := strconv.Atoi(v); err == nil {
+		return time.Duration(n) * time.Second
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		log.Fatalf("%s: %v", k, err)
+	}
+	return d
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, p := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ';' || r == ' ' || r == '\n' }) {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func loadConfig() *Config {
+	host, _ := os.Hostname()
+	c := &Config{
+		Listen:       env("LISTEN", ":443"),
+		TLSCert:      env("TLS_CERT", ""),
+		TLSKey:       env("TLS_KEY", ""),
+		UDPListen:    env("UDP_LISTEN", ":7480"),
+		ServerID:     env("SERVER_ID", host),
+		PublicURL:    env("PUBLIC_URL", ""),
+		FedPeers:     splitList(env("FED_PEERS", "")),
+		FedSecret:    env("FED_SECRET", ""),
+		FedInsecure:  env("FED_INSECURE", "false") == "true",
+		AccessToken:  env("ACCESS_TOKEN", ""),
+		AllowedNets:  map[ID16]bool{},
+		PingInterval: envDur("PING_INTERVAL", 240*time.Second),
+		StoreTTL:     envDur("STORE_TTL", 24*time.Hour),
+		AnnounceTTL:  envDur("ANNOUNCE_TTL", 48*time.Hour),
+		Verbose:      env("VERBOSE", "false") == "true",
+	}
+	c.StoreMax, _ = strconv.Atoi(env("STORE_MAX", "200"))
+	if _, p, err := net.SplitHostPort(c.UDPListen); err == nil {
+		c.UDPPort, _ = strconv.Atoi(p)
+	}
+	if v := env("UDP_PUBLIC_PORT", ""); v != "" {
+		c.UDPPort, _ = strconv.Atoi(v)
+	}
+	for _, n := range splitList(env("ALLOWED_NETWORKS", "")) {
+		b, err := hex.DecodeString(n)
+		if err != nil || len(b) != 16 {
+			log.Fatalf("ALLOWED_NETWORKS: %q is not a 32-hex-digit network ID", n)
+		}
+		var id ID16
+		copy(id[:], b)
+		c.AllowedNets[id] = true
+	}
+	if c.PingInterval < 10*time.Second {
+		c.PingInterval = 10 * time.Second
+	}
+	return c
+}
+
+// certReloader serves the certificate files and picks up renewals (e.g. from the certbot
+// container) without a restart.
+type certReloader struct {
+	certFile, keyFile string
+	mu                sync.Mutex
+	cert              *tls.Certificate
+	mod               time.Time
+	checked           time.Time
+}
+
+func (r *certReloader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cert != nil && time.Since(r.checked) < time.Minute {
+		return r.cert, nil
+	}
+	r.checked = time.Now()
+	st, err := os.Stat(r.certFile)
+	if err != nil {
+		if r.cert != nil {
+			return r.cert, nil
+		}
+		return nil, err
+	}
+	if r.cert == nil || st.ModTime().After(r.mod) {
+		c, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
+		if err != nil {
+			if r.cert != nil {
+				return r.cert, nil
+			}
+			return nil, err
+		}
+		r.cert, r.mod = &c, st.ModTime()
+		log.Printf("tls: loaded certificate %s", r.certFile)
+	}
+	return r.cert, nil
+}
+
+// udpReflector answers "what is my public address" probes used for NAT hole punching:
+// request 0xB0 + nonce(8); reply 0xB1 + nonce + family(4|6) + ip + port(2).
+func udpReflector(addr string) {
+	pc, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		log.Printf("udp: %v (hole punching disabled)", err)
+		return
+	}
+	log.Printf("udp: address reflector on %s", addr)
+	buf := make([]byte, 64)
+	for {
+		n, from, err := pc.ReadFrom(buf)
+		if err != nil {
+			continue
+		}
+		if n != 9 || buf[0] != 0xB0 {
+			continue
+		}
+		ua, ok := from.(*net.UDPAddr)
+		if !ok {
+			continue
+		}
+		reply := []byte{0xB1}
+		reply = append(reply, buf[1:9]...)
+		if ip4 := ua.IP.To4(); ip4 != nil {
+			reply = append(append(reply, 4), ip4...)
+		} else {
+			reply = append(append(reply, 6), ua.IP.To16()...)
+		}
+		reply = appendU16(reply, uint16(ua.Port))
+		pc.WriteTo(reply, from)
+	}
+}
+
+func main() {
+	showVersion := flag.Bool("version", false, "print version")
+	flag.Parse()
+	if *showVersion {
+		println(version)
+		return
+	}
+	cfg := loadConfig()
+	hub := NewHub(cfg)
+	var fed *Federation
+	if cfg.FedSecret != "" {
+		fed = NewFederation(hub, cfg)
+		if cfg.PublicURL == "" {
+			log.Printf("warning: PUBLIC_URL is not set; other servers can't gossip this one's address")
+		}
+	}
+	go udpReflector(cfg.UDPListen)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/ws", hub.ServeClient)
+	if fed != nil {
+		mux.HandleFunc("/v1/fed", fed.ServeFed)
+	}
+	// Latency probe: apps time this to pick the nearest server.
+	mux.HandleFunc("/v1/ping", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		json.NewEncoder(w).Encode(map[string]any{"server": cfg.ServerID, "time": time.Now().UnixMilli(), "udp_port": cfg.UDPPort})
+	})
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
+	mux.HandleFunc("/v1/stats", func(w http.ResponseWriter, r *http.Request) {
+		if cfg.AccessToken != "" && r.Header.Get("Authorization") != "Bearer "+cfg.AccessToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(hub.stats())
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write([]byte("Radiomesh PTT coordination server " + version + "\n"))
+	})
+
+	srv := &http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	log.Printf("ptt-coord-server %s as %q on %s", version, cfg.ServerID, cfg.Listen)
+	if cfg.TLSCert != "" {
+		r := &certReloader{certFile: cfg.TLSCert, keyFile: cfg.TLSKey}
+		srv.TLSConfig = &tls.Config{GetCertificate: r.get, MinVersion: tls.VersionTLS12,
+			NextProtos: []string{"http/1.1"}} // WebSockets need HTTP/1.1
+		// Wait for the first certificate (certbot may still be issuing it).
+		for i := 0; ; i++ {
+			if _, err := r.get(nil); err == nil {
+				break
+			} else if i%12 == 0 {
+				log.Printf("tls: waiting for certificate: %v", err)
+			}
+			time.Sleep(5 * time.Second)
+		}
+		log.Fatal(srv.ListenAndServeTLS("", ""))
+	}
+	log.Printf("TLS_CERT not set: serving plain HTTP (put a TLS reverse proxy in front)")
+	log.Fatal(srv.ListenAndServe())
+}

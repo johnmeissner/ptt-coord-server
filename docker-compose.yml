@@ -1,0 +1,30 @@
+# Radiomesh PTT coordination server.
+#   cp .env.example .env   # fill in DOMAIN, Cloudflare token, secrets
+#   docker compose up -d
+services:
+  certbot:
+    image: certbot/dns-cloudflare:latest
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    env_file: .env
+    volumes:
+      - ./certbot/entrypoint.sh:/entrypoint.sh:ro
+      - ./letsencrypt:/etc/letsencrypt
+
+  ptt-coord:
+    image: ghcr.io/johnmeissner/ptt-coord-server:latest
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      LISTEN: ":443"
+      UDP_LISTEN: ":7480"
+      TLS_CERT: /etc/letsencrypt/live/${DOMAIN}/fullchain.pem
+      TLS_KEY: /etc/letsencrypt/live/${DOMAIN}/privkey.pem
+    ports:
+      - "443:443/tcp"
+      - "7480:7480/udp"
+    volumes:
+      - ./letsencrypt:/etc/letsencrypt:ro
+    depends_on:
+      - certbot

@@ -1,0 +1,144 @@
+name: Test, build & release
+
+# Every push runs the tests and builds binaries and the Docker image. Pushes to main publish a
+# GitHub Release (tag v<VERSION>.<run>) whose notes list the commits since the previous release,
+# and push the image to ghcr.io/<owner>/ptt-coord-server (:latest and :<version>).
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Version
+        id: version
+        run: |
+          v="$(tr -d '[:space:]' < VERSION).${{ github.run_number }}"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Version **$v**" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Vet & test
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; echo "::error::gofmt needed"; exit 1; }
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build binaries
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 linux/arm windows/amd64 darwin/arm64; do
+            os=${target%/*}; arch=${target#*/}
+            ext=""; [ "$os" = windows ] && ext=".exe"
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
+              -ldflags "-s -w -X main.version=$VERSION" \
+              -o "dist/ptt-coord-server-$VERSION-$os-$arch$ext" .
+          done
+          (cd dist && sha256sum * > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries
+          path: dist/*
+
+  docker:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image name
+        id: img
+        run: echo "name=ghcr.io/$(echo '${{ github.repository_owner }}' | tr 'A-Z' 'a-z')/ptt-coord-server" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ needs.build.outputs.version }}
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: |
+            ${{ steps.img.outputs.name }}:latest
+            ${{ steps.img.outputs.name }}:${{ needs.build.outputs.version }}
+
+  release:
+    needs: [build, docker]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: binaries
+          path: dist
+
+      - name: Write release notes
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          git fetch --tags --force
+          prev=$(git tag --list 'v*' --sort=-v:refname | head -1)
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr 'A-Z' 'a-z')
+          {
+            echo "## PTT coordination server $VERSION"
+            echo
+            if [ -n "$prev" ]; then echo "### Changes since $prev"; range="$prev..HEAD"
+            else echo "### Changes"; range="HEAD"; fi
+            echo
+            git log --no-merges --format='- %s (%h)' $range
+            echo
+            echo "### Docker"
+            echo
+            echo '```'
+            echo "docker pull ghcr.io/$owner/ptt-coord-server:$VERSION"
+            echo '```'
+            echo
+            echo "Or use \`docker-compose.yml\` from this repository (Let's Encrypt via Cloudflare included)."
+            echo "Binaries for Linux (amd64, arm64, arm), Windows and macOS are attached; see SHA256SUMS."
+          } > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          gh release view "$tag" >/dev/null 2>&1 && { echo "exists"; exit 0; }
+          for attempt in 1 2 3 4 5; do
+            gh release create "$tag" dist/* --target "$GITHUB_SHA" \
+              --title "PTT coordination server $VERSION" --notes-file notes.md --latest && exit 0
+            gh release view "$tag" >/dev/null 2>&1 && exit 0
+            sleep $((attempt * 15))
+          done
+          exit 1
