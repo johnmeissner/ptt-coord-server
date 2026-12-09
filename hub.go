@@ -126,18 +126,22 @@ func (h *Hub) ServeClient(w http.ResponseWriter, r *http.Request) {
 	}
 	op, hello, err := ws.ReadMessage(15 * time.Second)
 	if err != nil || op != opBinary || len(hello) < 1 || hello[0] != cHello {
+		log.Printf("client %s: no valid hello (%v)", r.RemoteAddr, err)
 		return
 	}
 	netID, node, token, err := verifyHello(hello[1:], challenge)
 	if err != nil {
+		log.Printf("client %s: rejected: %v", r.RemoteAddr, err)
 		ws.WriteBinary(append([]byte{sError, 1}, "authentication failed"...))
 		return
 	}
 	if h.cfg.AccessToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(h.cfg.AccessToken)) != 1 {
+		log.Printf("client %s (%s): rejected: wrong or missing access token", r.RemoteAddr, short(node))
 		ws.WriteBinary(append([]byte{sError, 2}, "access token required"...))
 		return
 	}
 	if len(h.cfg.AllowedNets) > 0 && !h.cfg.AllowedNets[netID] {
+		log.Printf("client %s (%s): rejected: network %x not in ALLOWED_NETWORKS", r.RemoteAddr, short(node), netID)
 		ws.WriteBinary(append([]byte{sError, 3}, "network not allowed on this server"...))
 		return
 	}

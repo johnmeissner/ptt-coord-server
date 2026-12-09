@@ -236,7 +236,10 @@ func main() {
 	})
 
 	srv := &http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	log.Printf("ptt-coord-server %s as %q on %s", version, cfg.ServerID, cfg.Listen)
+	log.Printf("ptt-coord-server %s as %q on %s (ping interval %s)", version, cfg.ServerID, cfg.Listen, cfg.PingInterval)
+	if cfg.AccessToken != "" {
+		log.Printf("ACCESS_TOKEN is set: apps must have the same token in their server entry")
+	}
 	if cfg.TLSCert != "" {
 		r := &certReloader{certFile: cfg.TLSCert, keyFile: cfg.TLSKey}
 		srv.TLSConfig = &tls.Config{GetCertificate: r.get, MinVersion: tls.VersionTLS12,
@@ -246,7 +249,8 @@ func main() {
 			if _, err := r.get(nil); err == nil {
 				break
 			} else if i%12 == 0 {
-				log.Printf("tls: waiting for certificate: %v", err)
+				log.Printf("tls: waiting for certificate (not accepting connections yet): %v", err)
+				log.Printf("tls: check the certbot container's log, DOMAIN and CLOUDFLARE_API_TOKEN in .env")
 			}
 			time.Sleep(5 * time.Second)
 		}
