@@ -35,6 +35,9 @@ type Config struct {
 	FedPeers     []string
 	FedSecret    string
 	FedInsecure  bool
+	FedListen    string       // separate plain-HTTP listener for /v1/fed (e.g. NetBird only)
+	FedURL       string       // how other servers reach this one's /v1/fed
+	FedAllow     []*net.IPNet // federation only to/from these networks (e.g. NetBird 100.64.0.0/10)
 	AccessToken  string
 	AllowedNets  map[ID16]bool
 	PingInterval time.Duration
@@ -88,6 +91,8 @@ func loadConfig() *Config {
 		FedPeers:     splitList(env("FED_PEERS", "")),
 		FedSecret:    env("FED_SECRET", ""),
 		FedInsecure:  env("FED_INSECURE", "false") == "true",
+		FedListen:    env("FED_LISTEN", ""),
+		FedURL:       env("FED_URL", ""),
 		AccessToken:  env("ACCESS_TOKEN", ""),
 		AllowedNets:  map[ID16]bool{},
 		PingInterval: envDur("PING_INTERVAL", 240*time.Second),
@@ -110,6 +115,19 @@ func loadConfig() *Config {
 		var id ID16
 		copy(id[:], b)
 		c.AllowedNets[id] = true
+	}
+	allow := env("FED_ALLOW_NETS", "")
+	if allow == "" && c.FedListen != "" {
+		allow = "100.64.0.0/10" // NetBird's address range
+	}
+	if allow != "none" {
+		for _, s := range splitList(allow) {
+			_, n, err := net.ParseCIDR(s)
+			if err != nil {
+				log.Fatalf("FED_ALLOW_NETS: %q: %v", s, err)
+			}
+			c.FedAllow = append(c.FedAllow, n)
+		}
 	}
 	if c.PingInterval < 10*time.Second {
 		c.PingInterval = 10 * time.Second
@@ -202,21 +220,45 @@ func main() {
 	if cfg.FedSecret != "" {
 		fed = NewFederation(hub, cfg)
 		if cfg.PublicURL == "" {
-			log.Printf("warning: PUBLIC_URL is not set; other servers can't gossip this one's address")
+			log.Printf("warning: PUBLIC_URL is not set; phones won't learn this server's address from other servers")
 		}
+		where := "on " + cfg.Listen
+		if cfg.FedListen != "" {
+			where = "on " + cfg.FedListen + " (plain HTTP inside the federation network)"
+		}
+		log.Printf("federation: enabled %s, only with %s; FED_PEERS: %s", where, netsString(cfg.FedAllow),
+			strings.Join(cfg.FedPeers, ", "))
+		if len(cfg.FedPeers) == 0 {
+			log.Printf("federation: FED_PEERS is empty: this server waits for others to connect to it")
+		}
+	} else if len(cfg.FedPeers) > 0 || cfg.FedListen != "" {
+		log.Printf("warning: FED_PEERS/FED_LISTEN are set but FED_SECRET is empty: federation is OFF")
 	}
 	go udpReflector(cfg.UDPListen)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/ws", hub.ServeClient)
-	if fed != nil {
+	if fed != nil && cfg.FedListen == "" {
 		mux.HandleFunc("/v1/fed", fed.ServeFed)
+	}
+	if fed != nil && cfg.FedListen != "" {
+		// Federation on its own listener, reachable only over the federation network (NetBird
+		// encrypts it; the shared secret authenticates it).
+		fm := http.NewServeMux()
+		fm.HandleFunc("/v1/fed", fed.ServeFed)
+		fs := &http.Server{Addr: cfg.FedListen, Handler: fm, ReadHeaderTimeout: 10 * time.Second}
+		go func() { log.Fatal(fs.ListenAndServe()) }()
 	}
 	// Latency probe: apps time this to pick the nearest server.
 	mux.HandleFunc("/v1/ping", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		json.NewEncoder(w).Encode(map[string]any{"server": cfg.ServerID, "time": time.Now().UnixMilli(), "udp_port": cfg.UDPPort})
+		resp := map[string]any{"server": cfg.ServerID, "time": time.Now().UnixMilli(), "udp_port": cfg.UDPPort}
+		if fed != nil {
+			resp["federated"] = fed.connectedCount()
+			resp["federation_known"] = len(fed.status())
+		}
+		json.NewEncoder(w).Encode(resp)
 	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
 	mux.HandleFunc("/v1/stats", func(w http.ResponseWriter, r *http.Request) {
@@ -225,7 +267,11 @@ func main() {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(hub.stats())
+		st := hub.stats()
+		if fed != nil {
+			st.Federation = fed.status()
+		}
+		json.NewEncoder(w).Encode(st)
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,11 +20,18 @@ type testClient struct {
 }
 
 func newServer(t *testing.T, id, secret string, peers ...string) (*httptest.Server, *Hub) {
+	return newServerCfg(t, id, secret, nil, peers...)
+}
+
+func newServerCfg(t *testing.T, id, secret string, mut func(*Config), peers ...string) (*httptest.Server, *Hub) {
 	mux := http.NewServeMux()
 	s := httptest.NewUnstartedServer(mux)
 	cfg := &Config{ServerID: id, PingInterval: 30 * time.Second, StoreTTL: time.Hour, StoreMax: 10,
 		AnnounceTTL: time.Hour, FedSecret: secret, FedPeers: peers, AllowedNets: map[ID16]bool{},
 		PublicURL: "http://" + s.Listener.Addr().String()}
+	if mut != nil {
+		mut(cfg)
+	}
 	hub := NewHub(cfg)
 	mux.HandleFunc("/v1/ws", hub.ServeClient)
 	if secret != "" {
@@ -296,4 +304,76 @@ func connectAs(t *testing.T, s *httptest.Server, netID ID16, pub ed25519.PublicK
 	}()
 	t.Cleanup(ws.Close)
 	return c
+}
+
+// A server reachable under two URLs (e.g. its NetBird address in FED_PEERS and its public name
+// in PUBLIC_URL) must keep one stable link, not re-dial and replace it every few seconds.
+func TestFederationAliasStable(t *testing.T) {
+	sa, ha := newServer(t, "alias-z", "secret")
+	alias := strings.Replace(sa.URL, "127.0.0.1", "localhost", 1)
+	_, hb := newServer(t, "alias-b", "secret", alias)
+	time.Sleep(14 * time.Second)
+	ha.fed.mu.Lock()
+	la, lb := ha.fed.linked, 0
+	ha.fed.mu.Unlock()
+	hb.fed.mu.Lock()
+	lb = hb.fed.linked
+	hb.fed.mu.Unlock()
+	if la > 1 || lb > 1 {
+		t.Fatalf("link was replaced: a linked %d times, b %d times", la, lb)
+	}
+	if ha.fed.connectedCount() != 1 || hb.fed.connectedCount() != 1 {
+		t.Fatalf("not linked: a=%d b=%d", ha.fed.connectedCount(), hb.fed.connectedCount())
+	}
+}
+
+func cidrs(t *testing.T, list ...string) []*net.IPNet {
+	var out []*net.IPNet
+	for _, c := range list {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// With FED_ALLOW_NETS, servers federate only over that network (NetBird), never elsewhere.
+func TestFederationAllowNets(t *testing.T) {
+	loop := func(c *Config) {
+		c.FedAllow = cidrs(t, "127.0.0.0/8")
+		c.FedURL = c.PublicURL
+		c.PublicURL = "https://" + c.ServerID + ".example.com:8443"
+	}
+	sa, ha := newServerCfg(t, "nb-a", "s", loop)
+	_, hb := newServerCfg(t, "nb-b", "s", loop, sa.URL)
+	deadline := time.Now().Add(5 * time.Second)
+	for ha.fed.connectedCount() < 1 || hb.fed.connectedCount() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("servers on the allowed network didn't federate")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// Phones are told the other servers' public URLs, not their federation URLs.
+	m := string(hb.fed.serversMsg())
+	if !strings.Contains(m, "https://nb-a.example.com:8443") || strings.Contains(m, sa.URL) {
+		t.Fatalf("servers message has the wrong URLs: %q", m)
+	}
+
+	// A server allowed only on NetBird's range refuses to dial a loopback address...
+	nb := func(c *Config) { c.FedAllow = cidrs(t, "100.64.0.0/10") }
+	_, hc := newServerCfg(t, "nb-c", "s", nb, sa.URL)
+	// ...and one only accepting NetBird refuses incoming loopback links.
+	sd, hd := newServerCfg(t, "nb-d", "s", nb)
+	_, he := newServer(t, "nb-e", "s", sd.URL)
+	time.Sleep(1500 * time.Millisecond)
+	if hc.fed.connectedCount() != 0 || hd.fed.connectedCount() != 0 || he.fed.connectedCount() != 0 {
+		t.Fatalf("federated outside the allowed network: c=%d d=%d e=%d",
+			hc.fed.connectedCount(), hd.fed.connectedCount(), he.fed.connectedCount())
+	}
+	st := hc.fed.status()
+	if len(st) != 1 || !strings.Contains(st[0].Error, "not on the federation network") {
+		t.Fatalf("status doesn't explain the refusal: %+v", st)
+	}
 }

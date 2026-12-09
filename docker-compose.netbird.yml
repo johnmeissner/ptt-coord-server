@@ -3,6 +3,9 @@
 #   docker compose -f docker-compose.netbird.yml up -d
 # (or set COMPOSE_FILE=docker-compose.netbird.yml in .env and use plain `docker compose`)
 #
+# Federation with other coordination servers (sharing peers) goes only over NetBird, on 8444.
+# Phones use 8443.
+#
 # ptt-coord shares the netbird container's network, so it answers on its NetBird address and,
 # through the ports published below, on the host's local addresses. The NetBird client here
 # accepts no routes (network routes, exit nodes) and serves none, so traffic to and from local
@@ -55,6 +58,9 @@ services:
     environment:
       LISTEN: ":8443"
       UDP_LISTEN: ":7480"
+      # Federation (sharing peers with other servers) runs only over NetBird: on its own port,
+      # not published on the host, and only to/from NetBird addresses (100.64.0.0/10).
+      FED_LISTEN: ":8444"
       TLS_CERT: /etc/letsencrypt/live/${DOMAIN}/fullchain.pem
       TLS_KEY: /etc/letsencrypt/live/${DOMAIN}/privkey.pem
     volumes:

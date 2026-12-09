@@ -61,10 +61,17 @@ Set `COMPOSE_FILE=docker-compose.netbird.yml` in `.env` to use plain `docker com
   doesn't act as a routing peer (`NB_DISABLE_CLIENT_ROUTES`, `NB_DISABLE_SERVER_ROUTES`). So
   a route your NetBird network advertises for the server's LAN, or an exit node, can't pull
   its replies to local phones into the tunnel; only traffic to NetBird peers uses NetBird.
-- NetBird access policies must let the phones' and other servers' NetBird groups reach this
-  peer on 8443/tcp and 7480/udp.
-- Federate servers over NetBird by putting their NetBird-reachable URLs in `FED_PEERS` and
-  `PUBLIC_URL`.
+- NetBird access policies must let the phones' NetBird group reach this peer on 8443/tcp and
+  7480/udp, and the servers reach each other on 8444/tcp.
+- **Federation goes only over NetBird.** The stack sets `FED_LISTEN=:8444`, so servers share
+  peers on port 8444, which isn't published on the host, and only with NetBird addresses
+  (`FED_ALLOW_NETS`, default `100.64.0.0/10`). The public 8443 port doesn't serve federation at
+  all, and the server won't dial another server whose address isn't on NetBird. Put the other
+  servers' NetBird addresses in `FED_PEERS`, e.g. `http://100.92.10.4:8444` (NetBird IPs are
+  stable; NetBird DNS names like `http://ptt2.netbird.cloud:8444` work too). Each server
+  advertises its own NetBird IP automatically, so the rest are found by gossip. Plain HTTP is
+  fine here: NetBird encrypts the link and `FED_SECRET` authenticates it. Phones are still told
+  the other servers' `PUBLIC_URL`s for failover.
 - The peer's NetBird identity is kept in the `netbird-client` volume, so re-creating the
   container doesn't add a new peer.
 
@@ -88,6 +95,9 @@ sooner than `PING_INTERVAL`.
 | `FED_SECRET` | – | Shared by all federated servers. Empty = standalone. |
 | `FED_PEERS` | – | Other servers' URLs (comma separated). One is enough; the rest is learned. |
 | `FED_INSECURE` | `false` | Accept self-signed certificates on federation links. |
+| `FED_LISTEN` | – | Serve federation on this separate plain-HTTP address (e.g. `:8444`) instead of `LISTEN`, for a private network like NetBird. `/v1/fed` is then not served on `LISTEN`. |
+| `FED_ALLOW_NETS` | `100.64.0.0/10` with `FED_LISTEN`, else any | Federate only with addresses in these networks, both directions. `none` = no restriction. |
+| `FED_URL` | auto | How other servers reach this one's federation endpoint. Default: with `FED_LISTEN`, `http://<this server's address in FED_ALLOW_NETS>:<port>` (its NetBird IP); otherwise `PUBLIC_URL`. |
 | `ACCESS_TOKEN` | – | If set, phones must present it (app: server entry → Access token). Also protects `/v1/stats`. |
 | `ALLOWED_NETWORKS` | – | Only serve these network IDs (32 hex digits; shown in the app under Mesh key). |
 | `PING_INTERVAL` | `240` | Seconds between keepalive pings to phones. Longer saves battery; keep it below the shortest NAT/firewall TCP idle timeout your phones see. |
@@ -113,6 +123,14 @@ ptt3 learns about ptt1 through ptt2 and links with it directly. Add a fourth ser
 any one of them in `FED_PEERS`, and nothing else changes. A phone on ptt1 talks to a phone on
 ptt3, private messages wait on whichever server the sender used until the recipient shows up
 anywhere in the federation, and phones learn all servers as fallbacks.
+
+## Checking federation
+
+- The log shows `federation: linked with <id>` for each server and, every time the reason changes,
+  `federation: can't reach <url>: <why>` (wrong secret, not on NetBird, federation off there…).
+- `GET /v1/stats` (with `Authorization: Bearer <ACCESS_TOKEN>` if set) lists linked servers and
+  the ones that can't be reached, with the error.
+- In the apps, **Test connection** on a server shows how many servers it is linked with.
 
 ## Protocol
 

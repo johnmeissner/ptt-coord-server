@@ -147,6 +147,14 @@ on any change (name, talkgroups, prekey rotation).
 Servers sharing `FED_SECRET` link over WebSockets (HMAC-authenticated hello), exchange which
 phones are connected where, flood broadcast/group frames to each other (duplicate-suppressed),
 route unicast frames to the server hosting the recipient, hand over stored messages when the
-recipient turns up elsewhere, and gossip each other's URLs. So configuring one peer is enough;
-the server mesh fills itself in. Phones receive the list of federated servers and use them as
-fallbacks.
+recipient turns up elsewhere, and gossip each other's federation URLs. So configuring one peer
+is enough; the server mesh fills itself in. Phones receive the federated servers' public URLs
+and use them as fallbacks.
+
+Hello (v2, both directions, first message): `0x01` id(str8) fedUrl(str8) publicUrl(str8) ts(8)
+nonce(16) mac(32), with mac = HMAC-SHA256(FED_SECRET, "PTTFED2"‖id‖0‖fedUrl‖0‖publicUrl‖ts‖nonce)
+and |now − ts| ≤ 300 s. One link per pair of servers: a server reached under a second URL is
+recognised by its ID and not dialed again, and an established link is never replaced.
+
+With `FED_LISTEN`, federation runs on its own listener inside a private network (NetBird) and
+`FED_ALLOW_NETS` restricts both incoming links and outgoing dials to that network.

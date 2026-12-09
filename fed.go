@@ -6,12 +6,14 @@ package main
 // other's URLs so the server mesh fills itself in and heals when links drop.
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -26,31 +28,45 @@ type Federation struct {
 	hub     *Hub
 	cfg     *Config
 	mu      sync.Mutex
-	known   map[string]bool      // base URLs of servers (config + gossip)
+	known   map[string]bool      // federation URLs of servers (config + gossip)
 	dialing map[string]bool      // URLs with a dial loop running
 	selfURL map[string]bool      // URLs that turned out to be this server
+	urlID   map[string]string    // federation URL -> server ID it reached
 	peers   map[string]*FedPeer  // server ID -> live link
 	byURL   map[string]time.Time // last successful contact per URL
+	errs    map[string]dialErr   // last dial failure per URL (for logs and /v1/stats)
 	tlsConf *tls.Config
+	linked  int    // links established (for tests and stats)
+	lastAdv string // last advertised own federation URL
+}
+
+type dialErr struct {
+	msg    string
+	at     time.Time
+	logged time.Time
 }
 
 type FedPeer struct {
 	fed      *Federation
 	ws       *wsConn
 	id       string
-	url      string
+	url      string // federation URL (how servers reach it)
+	public   string // public URL (how phones reach it)
 	outgoing bool
+	since    time.Time
 	send     chan []byte
 }
 
 func NewFederation(h *Hub, cfg *Config) *Federation {
 	f := &Federation{hub: h, cfg: cfg, known: map[string]bool{}, dialing: map[string]bool{},
-		selfURL: map[string]bool{}, peers: map[string]*FedPeer{}, byURL: map[string]time.Time{},
+		selfURL: map[string]bool{}, urlID: map[string]string{}, peers: map[string]*FedPeer{},
+		byURL: map[string]time.Time{}, errs: map[string]dialErr{},
 		tlsConf: &tls.Config{InsecureSkipVerify: cfg.FedInsecure}}
 	h.fed = f
 	for _, u := range cfg.FedPeers {
 		f.addURL(u)
 	}
+	go f.watchSelfURL()
 	return f
 }
 
@@ -71,9 +87,94 @@ func normURL(u string) string {
 	return u
 }
 
+// fedSelfURL is the URL other servers use to reach this one's federation endpoint: FED_URL,
+// else (with FED_LISTEN) this server's address on the federation network (e.g. its NetBird IP),
+// else PUBLIC_URL.
+func (f *Federation) fedSelfURL() string {
+	if f.cfg.FedURL != "" {
+		return normURL(f.cfg.FedURL)
+	}
+	if f.cfg.FedListen != "" {
+		_, port, err := net.SplitHostPort(f.cfg.FedListen)
+		if err != nil {
+			return ""
+		}
+		if ip := localIPIn(f.cfg.FedAllow); ip != nil {
+			return "http://" + net.JoinHostPort(ip.String(), port)
+		}
+		return ""
+	}
+	return normURL(f.cfg.PublicURL)
+}
+
+// localIPIn returns an address of this host inside one of nets (e.g. the NetBird interface).
+func localIPIn(nets []*net.IPNet) net.IP {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	for _, a := range addrs {
+		ipn, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		for _, n := range nets {
+			if n.Contains(ipn.IP) {
+				return ipn.IP
+			}
+		}
+	}
+	return nil
+}
+
+func ipAllowed(nets []*net.IPNet, ip net.IP) bool {
+	if len(nets) == 0 {
+		return true
+	}
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// watchSelfURL re-advertises this server when its federation address appears or changes (the
+// NetBird interface may come up after the server starts).
+func (f *Federation) watchSelfURL() {
+	for {
+		u := f.fedSelfURL()
+		f.mu.Lock()
+		changed := u != f.lastAdv
+		f.lastAdv = u
+		f.mu.Unlock()
+		if changed {
+			if u == "" {
+				log.Printf("federation: no address on the federation network yet (FED_ALLOW_NETS %s); waiting for NetBird",
+					netsString(f.cfg.FedAllow))
+			} else {
+				log.Printf("federation: other servers reach this one at %s", u)
+				f.broadcastPeers()
+			}
+		}
+		time.Sleep(15 * time.Second)
+	}
+}
+
+func netsString(nets []*net.IPNet) string {
+	var s []string
+	for _, n := range nets {
+		s = append(s, n.String())
+	}
+	if len(s) == 0 {
+		return "any"
+	}
+	return strings.Join(s, ",")
+}
+
 func (f *Federation) addURL(u string) {
 	u = normURL(u)
-	if u == "" || u == normURL(f.cfg.PublicURL) {
+	if u == "" || u == f.fedSelfURL() {
 		return
 	}
 	f.mu.Lock()
@@ -110,12 +211,13 @@ func (f *Federation) dialLoop(u string) {
 			time.Sleep(30 * time.Second)
 			continue
 		}
-		ws, err := wsDial(fedWSURL(u), nil, f.tlsConf, 15*time.Second)
+		ws, err := f.dial(u)
 		if err == nil {
 			backoff = 5 * time.Second
+			f.clearErr(u)
 			f.run(ws, u, true)
-		} else if f.cfg.Verbose {
-			log.Printf("federation: %s: %v", u, err)
+		} else {
+			f.noteErr(u, err)
 		}
 		time.Sleep(backoff)
 		if backoff < 2*time.Minute {
@@ -124,9 +226,78 @@ func (f *Federation) dialLoop(u string) {
 	}
 }
 
+// dial connects to another server's federation endpoint. With FED_ALLOW_NETS set, it only
+// connects to an address inside those networks (e.g. NetBird), never over the internet.
+func (f *Federation) dial(u string) (*wsConn, error) {
+	wsu := fedWSURL(u)
+	pu, err := url.Parse(wsu)
+	if err != nil {
+		return nil, err
+	}
+	addr := ""
+	if len(f.cfg.FedAllow) > 0 {
+		host := pu.Hostname()
+		ips, err := net.DefaultResolver.LookupIPAddr(context.Background(), host)
+		if err != nil {
+			return nil, fmt.Errorf("can't resolve %s: %v", host, err)
+		}
+		var pick net.IP
+		for _, ip := range ips {
+			if ipAllowed(f.cfg.FedAllow, ip.IP) {
+				pick = ip.IP
+				break
+			}
+		}
+		if pick == nil {
+			return nil, fmt.Errorf("%s is not on the federation network (%s): refusing to federate over the internet",
+				host, netsString(f.cfg.FedAllow))
+		}
+		port := pu.Port()
+		if port == "" {
+			port = "80"
+			if pu.Scheme == "wss" {
+				port = DefaultPort
+			}
+		}
+		addr = net.JoinHostPort(pick.String(), port)
+	}
+	ws, err := wsDialAddr(wsu, addr, nil, f.tlsConf, 15*time.Second)
+	if err != nil && strings.Contains(err.Error(), "404") {
+		err = fmt.Errorf("%v (federation is off there: FED_SECRET empty, or it federates on FED_LISTEN at another address)", err)
+	}
+	return ws, err
+}
+
+func (f *Federation) noteErr(u string, err error) {
+	f.mu.Lock()
+	e := f.errs[u]
+	msg := err.Error()
+	now := time.Now()
+	logIt := e.msg != msg || now.Sub(e.logged) > 10*time.Minute
+	e.msg, e.at = msg, now
+	if logIt {
+		e.logged = now
+	}
+	f.errs[u] = e
+	f.mu.Unlock()
+	if logIt {
+		log.Printf("federation: can't reach %s: %v", u, err)
+	}
+}
+
+func (f *Federation) clearErr(u string) {
+	f.mu.Lock()
+	delete(f.errs, u)
+	f.mu.Unlock()
+}
+
+// connectedToURL: is the server at u (by any of its URLs) already linked?
 func (f *Federation) connectedToURL(u string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if id, ok := f.urlID[u]; ok && f.peers[id] != nil {
+		return true
+	}
 	for _, p := range f.peers {
 		if p.url == u {
 			return true
@@ -140,6 +311,14 @@ func (f *Federation) ServeFed(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "federation disabled", http.StatusNotFound)
 		return
 	}
+	if len(f.cfg.FedAllow) > 0 {
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if ip := net.ParseIP(host); ip == nil || !ipAllowed(f.cfg.FedAllow, ip) {
+			log.Printf("federation: refused %s: not on the federation network (%s)", r.RemoteAddr, netsString(f.cfg.FedAllow))
+			http.Error(w, "federation only over the federation network", http.StatusForbidden)
+			return
+		}
+	}
 	ws, err := wsAccept(w, r)
 	if err != nil {
 		return
@@ -147,25 +326,29 @@ func (f *Federation) ServeFed(w http.ResponseWriter, r *http.Request) {
 	f.run(ws, "", false)
 }
 
-// hello: id, url, ts, nonce, mac = HMAC(secret, "PTTFED1"|id|url|ts|nonce)
+// hello: id, fed url, public url, ts, nonce, mac = HMAC(secret, "PTTFED2"|id|0|fedurl|0|puburl|ts|nonce)
 func (f *Federation) helloMsg() []byte {
 	nonce := make([]byte, 16)
 	rand.Read(nonce)
 	ts := uint64(time.Now().Unix())
+	fu, pub := f.fedSelfURL(), normURL(f.cfg.PublicURL)
 	b := []byte{fHello}
 	b = appendStr8(b, f.cfg.ServerID)
-	b = appendStr8(b, normURL(f.cfg.PublicURL))
+	b = appendStr8(b, fu)
+	b = appendStr8(b, pub)
 	b = binary.BigEndian.AppendUint64(b, ts)
 	b = append(b, nonce...)
-	return append(b, f.mac(f.cfg.ServerID, normURL(f.cfg.PublicURL), ts, nonce)...)
+	return append(b, f.mac(f.cfg.ServerID, fu, pub, ts, nonce)...)
 }
 
-func (f *Federation) mac(id, u string, ts uint64, nonce []byte) []byte {
+func (f *Federation) mac(id, fu, pub string, ts uint64, nonce []byte) []byte {
 	m := hmac.New(sha256.New, []byte(f.cfg.FedSecret))
-	m.Write([]byte("PTTFED1"))
+	m.Write([]byte("PTTFED2"))
 	m.Write([]byte(id))
 	m.Write([]byte{0})
-	m.Write([]byte(u))
+	m.Write([]byte(fu))
+	m.Write([]byte{0})
+	m.Write([]byte(pub))
 	m.Write(binary.BigEndian.AppendUint64(nil, ts))
 	m.Write(nonce)
 	return m.Sum(nil)
@@ -178,29 +361,28 @@ func readStr8(b []byte) (string, []byte, error) {
 	return string(b[1 : 1+int(b[0])]), b[1+int(b[0]):], nil
 }
 
-func (f *Federation) checkHello(b []byte) (id, u string, err error) {
+func (f *Federation) checkHello(b []byte) (id, fu, pub string, err error) {
 	if len(b) < 1 || b[0] != fHello {
-		return "", "", errors.New("expected hello")
+		return "", "", "", errors.New("expected hello")
 	}
 	id, rest, err := readStr8(b[1:])
-	if err != nil {
-		return
+	if err == nil {
+		fu, rest, err = readStr8(rest)
 	}
-	u, rest, err = readStr8(rest)
-	if err != nil {
-		return
+	if err == nil {
+		pub, rest, err = readStr8(rest)
 	}
-	if len(rest) != 8+16+32 {
-		return "", "", errors.New("bad hello")
+	if err != nil || len(rest) != 8+16+32 {
+		return "", "", "", errors.New("bad hello (the other server needs ptt-coord-server 1.0.5 or later)")
 	}
 	ts := binary.BigEndian.Uint64(rest[:8])
 	if d := time.Now().Unix() - int64(ts); d > 300 || d < -300 {
-		return "", "", errors.New("clock skew too large")
+		return "", "", "", errors.New("clock skew too large (check NTP on both servers)")
 	}
-	if !hmac.Equal(rest[24:], f.mac(id, u, ts, rest[8:24])) {
-		return "", "", errors.New("bad federation secret")
+	if !hmac.Equal(rest[24:], f.mac(id, fu, pub, ts, rest[8:24])) {
+		return "", "", "", errors.New("bad federation secret (FED_SECRET differs)")
 	}
-	return id, u, nil
+	return id, fu, pub, nil
 }
 
 func (f *Federation) run(ws *wsConn, dialURL string, outgoing bool) {
@@ -212,9 +394,16 @@ func (f *Federation) run(ws *wsConn, dialURL string, outgoing bool) {
 	if err != nil {
 		return
 	}
-	id, theirURL, err := f.checkHello(m)
+	id, theirURL, theirPublic, err := f.checkHello(m)
 	if err != nil {
-		log.Printf("federation: rejected %s: %v", dialURL, err)
+		who := dialURL
+		if who == "" {
+			who = ws.RemoteAddr()
+		}
+		log.Printf("federation: rejected %s: %v", who, err)
+		if dialURL != "" {
+			f.noteErr(dialURL, err)
+		}
 		return
 	}
 	if id == f.cfg.ServerID {
@@ -230,11 +419,20 @@ func (f *Federation) run(ws *wsConn, dialURL string, outgoing bool) {
 	if u == "" {
 		u = normURL(theirURL)
 	}
-	p := &FedPeer{fed: f, ws: ws, id: id, url: u, outgoing: outgoing, send: make(chan []byte, 2048)}
+	p := &FedPeer{fed: f, ws: ws, id: id, url: u, public: normURL(theirPublic), outgoing: outgoing,
+		since: time.Now(), send: make(chan []byte, 2048)}
 	f.mu.Lock()
+	if dialURL != "" {
+		f.urlID[dialURL] = id
+	}
+	if theirURL != "" {
+		f.urlID[normURL(theirURL)] = id
+	}
 	if old := f.peers[id]; old != nil {
-		// Two links between the same pair (both dialed): keep the one dialed by the lower ID.
-		keepNew := outgoing == (f.cfg.ServerID < id)
+		// Already linked. Keep an established link; only when both links are brand new (both
+		// servers dialed at once) pick the one dialed by the lower ID, which both sides agree on.
+		keepNew := time.Since(old.since) < 10*time.Second && outgoing == (f.cfg.ServerID < id) &&
+			old.outgoing != outgoing
 		if !keepNew {
 			f.mu.Unlock()
 			return
@@ -242,6 +440,7 @@ func (f *Federation) run(ws *wsConn, dialURL string, outgoing bool) {
 		go old.ws.Close()
 	}
 	f.peers[id] = p
+	f.linked++
 	f.byURL[u] = time.Now()
 	f.mu.Unlock()
 	if theirURL != "" {
@@ -420,13 +619,13 @@ func (f *Federation) broadcastPresence(op byte, netID, node ID16) {
 	}
 }
 
-// allURLs: this server plus every server it knows of, for gossip and for clients' fallback lists.
+// allURLs: federation URLs of this server and every server it knows of, for gossip.
 func (f *Federation) allURLs() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []string
-	if f.cfg.PublicURL != "" {
-		out = append(out, normURL(f.cfg.PublicURL))
+	if u := f.lastAdv; u != "" {
+		out = append(out, u)
 	}
 	for u := range f.known {
 		if !f.selfURL[u] {
@@ -469,8 +668,8 @@ func (f *Federation) serversMsg() []byte {
 	}
 	f.mu.Lock()
 	for _, p := range f.peers {
-		if p.url != "" {
-			urls = append(urls, p.url)
+		if p.public != "" {
+			urls = append(urls, p.public)
 		}
 	}
 	f.mu.Unlock()
@@ -483,6 +682,42 @@ func (f *Federation) serversMsg() []byte {
 		b = appendStr8(b, u)
 	}
 	return b
+}
+
+// FedStatus is one entry of /v1/stats "federation".
+type FedStatus struct {
+	ID     string `json:"id,omitempty"`
+	URL    string `json:"url"`
+	Public string `json:"public_url,omitempty"`
+	Since  string `json:"linked_since,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+func (f *Federation) status() []FedStatus {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []FedStatus
+	linked := map[string]bool{}
+	for _, p := range f.peers {
+		out = append(out, FedStatus{ID: p.id, URL: p.url, Public: p.public, Since: p.since.UTC().Format(time.RFC3339)})
+		linked[p.url] = true
+	}
+	for u := range f.known {
+		if linked[u] || f.selfURL[u] {
+			continue
+		}
+		if id, ok := f.urlID[u]; ok && f.peers[id] != nil {
+			continue
+		}
+		e := f.errs[u]
+		msg := e.msg
+		if msg == "" {
+			msg = "connecting"
+		}
+		out = append(out, FedStatus{URL: u, Error: msg})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].URL < out[j].URL })
+	return out
 }
 
 func (f *Federation) connectedCount() int {

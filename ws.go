@@ -43,6 +43,9 @@ type wsConn struct {
 	once   sync.Once
 }
 
+// RemoteAddr is the peer's address, for logs.
+func (w *wsConn) RemoteAddr() string { return w.c.RemoteAddr().String() }
+
 func acceptKey(key string) string {
 	h := sha1.Sum([]byte(key + wsGUID))
 	return base64.StdEncoding.EncodeToString(h[:])
@@ -80,6 +83,12 @@ func wsAccept(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 
 // wsDial opens a client WebSocket connection to ws:// or wss:// u.
 func wsDial(u string, header http.Header, tlsConf *tls.Config, timeout time.Duration) (*wsConn, error) {
+	return wsDialAddr(u, "", header, tlsConf, timeout)
+}
+
+// wsDialAddr is wsDial connecting to addr (host:port) instead of u's host, if addr is set; the
+// URL's host still goes in the Host header and TLS server name.
+func wsDialAddr(u, addr string, header http.Header, tlsConf *tls.Config, timeout time.Duration) (*wsConn, error) {
 	pu, err := url.Parse(u)
 	if err != nil {
 		return nil, err
@@ -92,6 +101,9 @@ func wsDial(u string, header http.Header, tlsConf *tls.Config, timeout time.Dura
 		} else {
 			host += ":80"
 		}
+	}
+	if addr != "" {
+		host = addr
 	}
 	d := &net.Dialer{Timeout: timeout}
 	var conn net.Conn

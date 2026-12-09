@@ -469,6 +469,8 @@ type Stats struct {
 	Remote   int `json:"remote_clients"`
 	Stored   int `json:"stored_messages"`
 	Servers  int `json:"federated_servers"`
+	// Federation lists linked servers and, with "error", known servers that can't be reached.
+	Federation []FedStatus `json:"federation,omitempty"`
 }
 
 func (h *Hub) stats() Stats {
