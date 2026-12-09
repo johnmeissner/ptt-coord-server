@@ -1,0 +1,60 @@
+# Radiomesh PTT coordination server joined to a NetBird network.
+#   cp .env.example .env   # fill in DOMAIN, Cloudflare token, secrets and NB_SETUP_KEY
+#   docker compose -f docker-compose.netbird.yml up -d
+# (or set COMPOSE_FILE=docker-compose.netbird.yml in .env and use plain `docker compose`)
+#
+# ptt-coord shares the netbird container's network, so it listens on the NetBird address
+# (and on the ports published below, if you keep them).
+services:
+  certbot:
+    image: certbot/dns-cloudflare:latest
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    env_file: .env
+    volumes:
+      - ./certbot/entrypoint.sh:/entrypoint.sh:ro
+      - ./letsencrypt:/etc/letsencrypt
+
+  netbird:
+    image: netbirdio/netbird:latest
+    restart: unless-stopped
+    hostname: ${NB_HOSTNAME:-ptt-coord}
+    cap_add:
+      - NET_ADMIN
+      - SYS_ADMIN
+      - SYS_RESOURCE
+    devices:
+      # Needed for userspace WireGuard when the host has no WireGuard kernel module.
+      - /dev/net/tun
+    environment:
+      NB_SETUP_KEY: ${NB_SETUP_KEY:?set NB_SETUP_KEY in .env}
+      NB_MANAGEMENT_URL: ${NB_MANAGEMENT_URL:-https://api.netbird.io:443}
+      NB_HOSTNAME: ${NB_HOSTNAME:-ptt-coord}
+      NB_LOG_LEVEL: ${NB_LOG_LEVEL:-info}
+    volumes:
+      - netbird-client:/var/lib/netbird
+    # Ports reachable from outside NetBird too (phones on the internet). Remove this block to
+    # serve over NetBird only.
+    ports:
+      - "8443:8443/tcp"
+      - "7480:7480/udp"
+
+  ptt-coord:
+    image: ghcr.io/johnmeissner/ptt-coord-server:latest
+    build: .
+    restart: unless-stopped
+    network_mode: service:netbird
+    env_file: .env
+    environment:
+      LISTEN: ":8443"
+      UDP_LISTEN: ":7480"
+      TLS_CERT: /etc/letsencrypt/live/${DOMAIN}/fullchain.pem
+      TLS_KEY: /etc/letsencrypt/live/${DOMAIN}/privkey.pem
+    volumes:
+      - ./letsencrypt:/etc/letsencrypt:ro
+    depends_on:
+      - certbot
+      - netbird
+
+volumes:
+  netbird-client:

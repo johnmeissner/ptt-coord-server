@@ -88,7 +88,7 @@ func wsDial(u string, header http.Header, tlsConf *tls.Config, timeout time.Dura
 	secure := pu.Scheme == "wss" || pu.Scheme == "https"
 	if pu.Port() == "" {
 		if secure {
-			host += ":443"
+			host += ":" + DefaultPort
 		} else {
 			host += ":80"
 		}

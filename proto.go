@@ -118,3 +118,6 @@ func appendStr8(b []byte, s string) []byte {
 }
 
 func appendU16(b []byte, v uint16) []byte { return binary.BigEndian.AppendUint16(b, v) }
+
+// DefaultPort is the coordination port used when a URL or LISTEN gives none.
+const DefaultPort = "8443"

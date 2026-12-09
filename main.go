@@ -79,7 +79,7 @@ func splitList(s string) []string {
 func loadConfig() *Config {
 	host, _ := os.Hostname()
 	c := &Config{
-		Listen:       env("LISTEN", ":443"),
+		Listen:       env("LISTEN", ":"+DefaultPort),
 		TLSCert:      env("TLS_CERT", ""),
 		TLSKey:       env("TLS_KEY", ""),
 		UDPListen:    env("UDP_LISTEN", ":7480"),

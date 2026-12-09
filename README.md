@@ -31,8 +31,35 @@ docker compose up -d
 
 The `certbot` container gets and renews a Let's Encrypt certificate for `DOMAIN` with a
 Cloudflare DNS challenge (the API token stays in `.env`), and the server picks up renewals
-without a restart. Open **443/tcp** (HTTPS/WebSocket) and **7480/udp** (address discovery for
-NAT traversal).
+without a restart. Open **8443/tcp** (HTTPS/WebSocket) and **7480/udp** (address discovery for
+NAT traversal). In the app the address is `https://ptt1.example.com:8443`; a URL without a port
+means 8443, so `ptt1.example.com` works too. A server behind a proxy on 443 is entered with
+`:443`.
+
+## Run over NetBird
+
+`docker-compose.netbird.yml` adds a NetBird client container and runs the server inside its
+network, so the server joins your NetBird network as its own peer (no NetBird needed on the
+host):
+
+```
+# in .env: NB_SETUP_KEY=<setup key from the NetBird dashboard>
+#          NB_MANAGEMENT_URL=<your management URL, if self-hosted>   NB_HOSTNAME=ptt-coord
+docker compose -f docker-compose.netbird.yml up -d
+docker compose -f docker-compose.netbird.yml exec netbird netbird status   # shows the NetBird IP
+```
+
+Set `COMPOSE_FILE=docker-compose.netbird.yml` in `.env` to use plain `docker compose` commands.
+
+- Phones and other servers on NetBird reach it at its NetBird address on 8443. The certificate
+  is for `DOMAIN`, so point `DOMAIN`'s DNS record at the NetBird IP (Let's Encrypt's DNS
+  challenge works for private addresses), or add a NetBird DNS record with that name.
+- The stack still publishes 8443/tcp and 7480/udp on the host for phones outside NetBird.
+  Delete the `ports:` block of the `netbird` service to serve over NetBird only.
+- Federate servers over NetBird by putting their NetBird-reachable URLs in `FED_PEERS` and
+  `PUBLIC_URL`.
+- The peer's NetBird identity is kept in the `netbird-client` volume, so re-creating the
+  container doesn't add a new peer.
 
 The image is published as `ghcr.io/johnmeissner/ptt-coord-server` (`:latest` and
 `:<version>`), and every release also has plain binaries for Linux, Windows and macOS.
@@ -45,12 +72,12 @@ sooner than `PING_INTERVAL`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `LISTEN` | `:443` | HTTPS (or HTTP) listen address. |
+| `LISTEN` | `:8443` | HTTPS (or HTTP) listen address. |
 | `TLS_CERT`, `TLS_KEY` | – | Certificate files (reloaded when renewed). Empty = plain HTTP. |
 | `UDP_LISTEN` | `:7480` | UDP address reflector for NAT traversal. |
 | `UDP_PUBLIC_PORT` | port of `UDP_LISTEN` | UDP port to tell phones, if mapped differently. |
 | `SERVER_ID` | hostname | Unique name in the federation. |
-| `PUBLIC_URL` | – | `https://name` other servers and phones use to reach this one. |
+| `PUBLIC_URL` | – | `https://name:8443` other servers and phones use to reach this one. |
 | `FED_SECRET` | – | Shared by all federated servers. Empty = standalone. |
 | `FED_PEERS` | – | Other servers' URLs (comma separated). One is enough; the rest is learned. |
 | `FED_INSECURE` | `false` | Accept self-signed certificates on federation links. |
@@ -70,9 +97,9 @@ Endpoints: `/v1/ws` (phones), `/v1/fed` (servers), `/v1/ping` (latency probe), `
 Three servers, each with the same `FED_SECRET`:
 
 ```
-ptt1: PUBLIC_URL=https://ptt1.radiomesh.me
-ptt2: PUBLIC_URL=https://ptt2.radiomesh.me  FED_PEERS=https://ptt1.radiomesh.me
-ptt3: PUBLIC_URL=https://ptt3.radiomesh.me  FED_PEERS=https://ptt2.radiomesh.me
+ptt1: PUBLIC_URL=https://ptt1.radiomesh.me:8443
+ptt2: PUBLIC_URL=https://ptt2.radiomesh.me:8443  FED_PEERS=https://ptt1.radiomesh.me:8443
+ptt3: PUBLIC_URL=https://ptt3.radiomesh.me:8443  FED_PEERS=https://ptt2.radiomesh.me:8443
 ```
 
 ptt3 learns about ptt1 through ptt2 and links with it directly. Add a fourth server later with

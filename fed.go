@@ -13,7 +13,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -59,6 +61,12 @@ func normURL(u string) string {
 	}
 	if !strings.Contains(u, "://") {
 		u = "https://" + u
+	}
+	// An https URL without a port means the default coordination port.
+	if pu, err := url.Parse(u); err == nil && pu.Port() == "" && pu.Host != "" &&
+		(pu.Scheme == "https" || pu.Scheme == "wss") {
+		pu.Host = net.JoinHostPort(pu.Hostname(), DefaultPort)
+		u = pu.String()
 	}
 	return u
 }

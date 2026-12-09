@@ -17,12 +17,12 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      LISTEN: ":443"
+      LISTEN: ":8443"
       UDP_LISTEN: ":7480"
       TLS_CERT: /etc/letsencrypt/live/${DOMAIN}/fullchain.pem
       TLS_KEY: /etc/letsencrypt/live/${DOMAIN}/privkey.pem
     ports:
-      - "443:443/tcp"
+      - "8443:8443/tcp"
       - "7480:7480/udp"
     volumes:
       - ./letsencrypt:/etc/letsencrypt:ro

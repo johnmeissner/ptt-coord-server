@@ -8,6 +8,6 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}"
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /ptt-coord-server /ptt-coord-server
-EXPOSE 443/tcp 7480/udp
+EXPOSE 8443/tcp 7480/udp
 USER nonroot
 ENTRYPOINT ["/ptt-coord-server"]
