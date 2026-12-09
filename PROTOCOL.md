@@ -90,6 +90,7 @@ Binary messages; first byte is the op.
 | S→C | `0x82` WELCOME | serverId(str8) pingInterval(2) udpPort(2) |
 | S→C | `0x88` SERVERS | n(1) n × url(str8): servers this one is federated with |
 | S→C | `0x83` PRESENCE | n(2) n × nodeId(16): everyone reachable through the server (federation included) |
+| S→C | `0x89` WHERE | n(2) n × [nodeId(16) serverId(str8)]: which server each phone is connected to (sent with PRESENCE and on changes; apps show it in the peer list) |
 | S→C | `0x84` / `0x85` | JOINED / LEFT nodeId(16) |
 | C→S | `0x02` SUBSCRIBE | n(1) n × tag(16): talkgroups to receive voice for |
 | both | `0x03` / `0x86` | FRAME: a mesh frame |

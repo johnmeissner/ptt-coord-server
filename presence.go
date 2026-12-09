@@ -78,9 +78,12 @@ func (h *Hub) applyJoin(from *FedPeer, origin string, seq uint64, netID, node ID
 	n.remote[node] = &remote{peer: from, origin: origin, seq: seq}
 	stored := n.stored[node]
 	delete(n.stored, node)
-	if e == nil && n.clients[node] == nil {
+	if n.clients[node] == nil && (e == nil || e.origin != origin) {
 		for _, c := range n.clients {
-			c.enqueue(append([]byte{sJoined}, node[:]...))
+			if e == nil {
+				c.enqueue(append([]byte{sJoined}, node[:]...))
+			}
+			c.enqueue(whereMsg(node, origin))
 		}
 	}
 	h.mu.Unlock()
@@ -187,4 +190,12 @@ func (h *Hub) rebind(old, p *FedPeer) {
 			}
 		}
 	}
+}
+
+// whereMsg tells phones which server a node is connected to.
+func whereMsg(node ID16, server string) []byte {
+	b := []byte{sWhere}
+	b = appendU16(b, 1)
+	b = append(b, node[:]...)
+	return appendStr8(b, server)
 }

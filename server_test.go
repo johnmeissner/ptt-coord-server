@@ -423,6 +423,15 @@ func TestFederationPartialMesh(t *testing.T) {
 			break
 		}
 	}
+	for {
+		m := a.expect(sWhere)
+		if bytes.Equal(m[3:19], c.node[:]) {
+			if s, _, _ := readStr8(m[19:]); s != "pm-c" {
+				t.Fatalf("where = %q, want pm-c", s)
+			}
+			break
+		}
+	}
 	// Private message A -> C and back, through B.
 	p := a.send(ftMessage, 0, c.node)
 	c.expectFrame(p)

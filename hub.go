@@ -260,6 +260,17 @@ func (h *Hub) register(c *Client, netID ID16) {
 		pres = append(pres, id[:]...)
 	}
 	c.enqueue(pres)
+	where := []byte{sWhere}
+	where = appendU16(where, uint16(len(ids)))
+	for _, id := range ids {
+		srv := h.cfg.ServerID
+		if n.clients[id] == nil {
+			srv = n.remote[id].origin
+		}
+		where = append(where, id[:]...)
+		where = appendStr8(where, srv)
+	}
+	c.enqueue(where)
 	for id, a := range n.announces {
 		if id != c.node {
 			c.enqueue(frameMsg(a.frame))
@@ -272,6 +283,7 @@ func (h *Hub) register(c *Client, netID ID16) {
 	for id, o := range n.clients {
 		if id != c.node {
 			o.enqueue(append([]byte{sJoined}, c.node[:]...))
+			o.enqueue(whereMsg(c.node, h.cfg.ServerID))
 		}
 	}
 	h.mu.Unlock()
@@ -288,9 +300,13 @@ func (h *Hub) unregister(c *Client) {
 	if n.clients[c.node] == c {
 		delete(n.clients, c.node)
 		gone = true
-		if n.remote[c.node] == nil {
+		if e := n.remote[c.node]; e == nil {
 			for _, o := range n.clients {
 				o.enqueue(append([]byte{sLeft}, c.node[:]...))
+			}
+		} else {
+			for _, o := range n.clients {
+				o.enqueue(whereMsg(c.node, e.origin)) // still reachable, on another server
 			}
 		}
 	}

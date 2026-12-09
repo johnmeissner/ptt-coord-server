@@ -43,6 +43,7 @@ const (
 	sFrame     = 0x86
 	sError     = 0x87
 	sServers   = 0x88
+	sWhere     = 0x89 // n(2) n × [node(16) server(str8)]: which server each phone is connected to
 )
 
 // Server <-> server (federation) ops.
