@@ -3,8 +3,10 @@
 #   docker compose -f docker-compose.netbird.yml up -d
 # (or set COMPOSE_FILE=docker-compose.netbird.yml in .env and use plain `docker compose`)
 #
-# ptt-coord shares the netbird container's network, so it listens on the NetBird address
-# (and on the ports published below, if you keep them).
+# ptt-coord shares the netbird container's network, so it answers on its NetBird address and,
+# through the ports published below, on the host's local addresses. The NetBird client here
+# accepts no routes (network routes, exit nodes) and serves none, so traffic to and from local
+# addresses always takes the host's normal path and never the NetBird tunnel.
 services:
   certbot:
     image: certbot/dns-cloudflare:latest
@@ -31,10 +33,15 @@ services:
       NB_MANAGEMENT_URL: ${NB_MANAGEMENT_URL:-https://api.netbird.io:443}
       NB_HOSTNAME: ${NB_HOSTNAME:-ptt-coord}
       NB_LOG_LEVEL: ${NB_LOG_LEVEL:-info}
+      # Don't install routes from NetBird (network routes, exit nodes): replies to phones on
+      # local addresses must leave through the host, not through a NetBird routing peer.
+      NB_DISABLE_CLIENT_ROUTES: "true"
+      # Don't act as a routing peer for anyone else either.
+      NB_DISABLE_SERVER_ROUTES: "true"
     volumes:
       - netbird-client:/var/lib/netbird
-    # Ports reachable from outside NetBird too (phones on the internet). Remove this block to
-    # serve over NetBird only.
+    # The server's ports on the host's local addresses (LAN, and the internet if forwarded).
+    # Remove this block to serve over NetBird only.
     ports:
       - "8443:8443/tcp"
       - "7480:7480/udp"

@@ -54,8 +54,15 @@ Set `COMPOSE_FILE=docker-compose.netbird.yml` in `.env` to use plain `docker com
 - Phones and other servers on NetBird reach it at its NetBird address on 8443. The certificate
   is for `DOMAIN`, so point `DOMAIN`'s DNS record at the NetBird IP (Let's Encrypt's DNS
   challenge works for private addresses), or add a NetBird DNS record with that name.
-- The stack still publishes 8443/tcp and 7480/udp on the host for phones outside NetBird.
+- It is also reachable on the host's local addresses: the stack publishes 8443/tcp and
+  7480/udp on the host, for phones on the LAN (or the internet, if forwarded) without NetBird.
   Delete the `ports:` block of the `netbird` service to serve over NetBird only.
+- The NetBird client in the stack accepts no NetBird routes (network routes or exit nodes) and
+  doesn't act as a routing peer (`NB_DISABLE_CLIENT_ROUTES`, `NB_DISABLE_SERVER_ROUTES`). So
+  a route your NetBird network advertises for the server's LAN, or an exit node, can't pull
+  its replies to local phones into the tunnel; only traffic to NetBird peers uses NetBird.
+- NetBird access policies must let the phones' and other servers' NetBird groups reach this
+  peer on 8443/tcp and 7480/udp.
 - Federate servers over NetBird by putting their NetBird-reachable URLs in `FED_PEERS` and
   `PUBLIC_URL`.
 - The peer's NetBird identity is kept in the `netbird-client` volume, so re-creating the
