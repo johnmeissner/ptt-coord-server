@@ -82,6 +82,13 @@ Behind a TLS-terminating reverse proxy, leave `TLS_CERT` empty (plain HTTP) and 
 proxy passes WebSocket upgrades on `/v1/ws` and `/v1/fed` and doesn't time out idle connections
 sooner than `PING_INTERVAL`.
 
+## Updating
+
+`docker compose up -d` fetches the newest image every time (`pull_policy: always`). The first
+log line shows the running version: `docker compose logs ptt-coord | head -1`. To build from
+this checkout instead: `docker build -t ghcr.io/johnmeissner/ptt-coord-server:latest .` and
+set `pull_policy: never`.
+
 ## Configuration (environment)
 
 | Variable | Default | Meaning |
@@ -124,7 +131,11 @@ any one of them in `FED_PEERS`, and nothing else changes. A phone on ptt1 talks 
 ptt3, private messages wait on whichever server the sender used until the recipient shows up
 anywhere in the federation, and phones learn all servers as fallbacks.
 
-## Checking federation
+## Checking federation and certificates
+
+- When the certificate loads, the log says which names it covers and whether its chain is
+  trusted. When a phone rejects it, the log says why, e.g. the phone connected by IP address or
+  by a name the certificate doesn't cover (`tls: unknown certificate` / `bad certificate`).
 
 - The log shows `federation: linked with <id>` for each server and, every time the reason changes,
   `federation: can't reach <url>: <why>` (wrong secret, not on NetBird, federation off there…).

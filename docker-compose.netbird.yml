@@ -51,7 +51,8 @@ services:
 
   ptt-coord:
     image: ghcr.io/johnmeissner/ptt-coord-server:latest
-    build: .
+    # Always run the newest release (docker compose up -d fetches it).
+    pull_policy: always
     restart: unless-stopped
     network_mode: service:netbird
     env_file: .env

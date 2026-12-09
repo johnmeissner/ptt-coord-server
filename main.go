@@ -9,6 +9,7 @@ package main
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -143,9 +144,23 @@ type certReloader struct {
 	cert              *tls.Certificate
 	mod               time.Time
 	checked           time.Time
+	diag              *tlsDiag
 }
 
-func (r *certReloader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+func (r *certReloader) leaf() *x509.Certificate {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cert == nil || len(r.cert.Certificate) == 0 {
+		return nil
+	}
+	l, _ := x509.ParseCertificate(r.cert.Certificate[0])
+	return l
+}
+
+func (r *certReloader) get(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if r.diag != nil {
+		r.diag.hello(h)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.cert != nil && time.Since(r.checked) < time.Minute {
@@ -169,6 +184,7 @@ func (r *certReloader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 		}
 		r.cert, r.mod = &c, st.ModTime()
 		log.Printf("tls: loaded certificate %s", r.certFile)
+		describeCert(&c)
 	}
 	return r.cert, nil
 }
@@ -288,6 +304,8 @@ func main() {
 	}
 	if cfg.TLSCert != "" {
 		r := &certReloader{certFile: cfg.TLSCert, keyFile: cfg.TLSKey}
+		r.diag = newTLSDiag(r.leaf)
+		srv.ErrorLog = log.New(r.diag, "", 0)
 		srv.TLSConfig = &tls.Config{GetCertificate: r.get, MinVersion: tls.VersionTLS12,
 			NextProtos: []string{"http/1.1"}} // WebSockets need HTTP/1.1
 		// Wait for the first certificate (certbot may still be issuing it).
