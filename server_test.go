@@ -377,3 +377,70 @@ func TestFederationAllowNets(t *testing.T) {
 		t.Fatalf("status doesn't explain the refusal: %+v", st)
 	}
 }
+
+func TestSplitList(t *testing.T) {
+	want := []string{"http://100.64.0.1:8444", "http://100.64.0.2:8444", "http://100.64.0.3:8444"}
+	for _, in := range []string{
+		`http://100.64.0.1:8444,http://100.64.0.2:8444,http://100.64.0.3:8444`,
+		`"http://100.64.0.1:8444, http://100.64.0.2:8444; http://100.64.0.3:8444"`,
+		`'http://100.64.0.1:8444 http://100.64.0.2:8444 http://100.64.0.3:8444'`,
+		`["http://100.64.0.1:8444","http://100.64.0.2:8444","http://100.64.0.3:8444"]`,
+		"http://100.64.0.1:8444\nhttp://100.64.0.2:8444\n http://100.64.0.3:8444\n",
+	} {
+		got := splitList(in)
+		if strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Errorf("splitList(%q) = %q", in, got)
+		}
+	}
+}
+
+// Servers that can't reach each other directly (A and C) still share phones through a server
+// both reach (B): presence, private messages and group audio all pass through B.
+func TestFederationPartialMesh(t *testing.T) {
+	deny := func(id string) func(*Config) {
+		return func(c *Config) { c.fedDeny = map[string]bool{id: true} }
+	}
+	sa, ha := newServerCfg(t, "pm-a", "s", deny("pm-c"))
+	sb, hb := newServer(t, "pm-b", "s", sa.URL)
+	sc, hc := newServerCfg(t, "pm-c", "s", deny("pm-a"), sb.URL)
+	deadline := time.Now().Add(5 * time.Second)
+	for ha.fed.connectedCount() < 1 || hb.fed.connectedCount() < 2 || hc.fed.connectedCount() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("mesh: a=%d b=%d c=%d", ha.fed.connectedCount(), hb.fed.connectedCount(), hc.fed.connectedCount())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if ha.fed.connectedCount() != 1 || hc.fed.connectedCount() != 1 {
+		t.Fatalf("A and C linked directly: a=%d c=%d", ha.fed.connectedCount(), hc.fed.connectedCount())
+	}
+	n := id("net")
+	a := connect(t, sa, n)
+	c := connect(t, sc, n)
+	for {
+		m := a.expect(sJoined)
+		if bytes.Equal(m[1:17], c.node[:]) {
+			break
+		}
+	}
+	// Private message A -> C and back, through B.
+	p := a.send(ftMessage, 0, c.node)
+	c.expectFrame(p)
+	p = c.send(ftMessage, 0, a.node)
+	a.expectFrame(p)
+	// Group audio.
+	tag := id("tg")
+	a.subscribe(tag)
+	time.Sleep(100 * time.Millisecond)
+	p = c.send(ftVoice, flagGroup, tag)
+	a.expectFrame(p)
+	// C's phone leaves: A hears about it through B.
+	c.ws.Close()
+	for {
+		m := a.expect(sLeft)
+		if bytes.Equal(m[1:17], c.node[:]) {
+			break
+		}
+	}
+	_ = hb
+}

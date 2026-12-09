@@ -326,7 +326,7 @@ func (f *Federation) ServeFed(w http.ResponseWriter, r *http.Request) {
 	f.run(ws, "", false)
 }
 
-// hello: id, fed url, public url, ts, nonce, mac = HMAC(secret, "PTTFED2"|id|0|fedurl|0|puburl|ts|nonce)
+// hello: id, fed url, public url, ts, nonce, mac = HMAC(secret, "PTTFED3"|id|0|fedurl|0|puburl|ts|nonce)
 func (f *Federation) helloMsg() []byte {
 	nonce := make([]byte, 16)
 	rand.Read(nonce)
@@ -343,7 +343,7 @@ func (f *Federation) helloMsg() []byte {
 
 func (f *Federation) mac(id, fu, pub string, ts uint64, nonce []byte) []byte {
 	m := hmac.New(sha256.New, []byte(f.cfg.FedSecret))
-	m.Write([]byte("PTTFED2"))
+	m.Write([]byte("PTTFED3"))
 	m.Write([]byte(id))
 	m.Write([]byte{0})
 	m.Write([]byte(fu))
@@ -373,7 +373,7 @@ func (f *Federation) checkHello(b []byte) (id, fu, pub string, err error) {
 		pub, rest, err = readStr8(rest)
 	}
 	if err != nil || len(rest) != 8+16+32 {
-		return "", "", "", errors.New("bad hello (the other server needs ptt-coord-server 1.0.5 or later)")
+		return "", "", "", errors.New("bad hello (the other server needs ptt-coord-server 1.0.7 or later)")
 	}
 	ts := binary.BigEndian.Uint64(rest[:8])
 	if d := time.Now().Unix() - int64(ts); d > 300 || d < -300 {
@@ -404,6 +404,9 @@ func (f *Federation) run(ws *wsConn, dialURL string, outgoing bool) {
 		if dialURL != "" {
 			f.noteErr(dialURL, err)
 		}
+		return
+	}
+	if f.cfg.fedDeny[id] {
 		return
 	}
 	if id == f.cfg.ServerID {
@@ -439,10 +442,14 @@ func (f *Federation) run(ws *wsConn, dialURL string, outgoing bool) {
 		}
 		go old.ws.Close()
 	}
+	replaced := f.peers[id]
 	f.peers[id] = p
 	f.linked++
 	f.byURL[u] = time.Now()
 	f.mu.Unlock()
+	if replaced != nil {
+		f.hub.rebind(replaced, p) // after f.mu: lock order is hub, then federation
+	}
 	if theirURL != "" {
 		f.addURL(theirURL)
 	}
@@ -452,14 +459,8 @@ func (f *Federation) run(ws *wsConn, dialURL string, outgoing bool) {
 
 	p.enqueue(f.peersMsg())
 	f.broadcastPeers() // tell everyone else about the new server too
-	for netID, nodes := range f.hub.localSnapshot() {
-		b := []byte{fSnapshot}
-		b = append(b, netID[:]...)
-		b = appendU16(b, uint16(len(nodes)))
-		for _, n := range nodes {
-			b = append(b, n[:]...)
-		}
-		p.enqueue(b)
+	for _, m := range f.hub.presenceTable(p) {
+		p.enqueue(m)
 	}
 	for netID, frames := range f.hub.cachedAnnounces() {
 		for _, fr := range frames {
@@ -523,32 +524,23 @@ func (f *Federation) handle(p *FedPeer, m []byte) {
 			rest = r
 			f.addURL(s)
 		}
-	case fSnapshot:
-		if len(m) < 1+16+2 {
-			return
-		}
-		var netID ID16
-		copy(netID[:], m[1:17])
-		n := int(binary.BigEndian.Uint16(m[17:19]))
-		if len(m) < 19+16*n {
-			return
-		}
-		for i := 0; i < n; i++ {
-			var node ID16
-			copy(node[:], m[19+16*i:])
-			f.hub.remoteJoin(p, netID, node)
-		}
 	case fJoin, fLeave:
-		if len(m) < 33 {
+		origin, seq, netID, node, ok := parsePresence(m)
+		if !ok {
 			return
 		}
-		var netID, node ID16
-		copy(netID[:], m[1:17])
-		copy(node[:], m[17:33])
+		var news bool
 		if m[0] == fJoin {
-			f.hub.remoteJoin(p, netID, node)
+			news = f.hub.applyJoin(p, origin, seq, netID, node)
 		} else {
-			f.hub.remoteLeave(p, netID, node)
+			news = f.hub.applyLeave(origin, seq, netID, node)
+		}
+		if news {
+			f.sendAll(m, p) // pass it on, so servers not linked to the origin learn it too
+		}
+	case fTableReq:
+		for _, t := range f.hub.presenceTable(p) {
+			p.enqueue(t)
 		}
 	case fFrame:
 		if len(m) < 17+frameHeaderLen {
@@ -604,18 +596,18 @@ func (f *Federation) flood(netID ID16, frame []byte, except *FedPeer) {
 	}
 }
 
-func (f *Federation) broadcastPresence(op byte, netID, node ID16) {
-	b := []byte{op}
-	b = append(b, netID[:]...)
-	b = append(b, node[:]...)
+// sendAll sends m to every linked server except `except`.
+func (f *Federation) sendAll(m []byte, except *FedPeer) {
 	f.mu.Lock()
 	var ps []*FedPeer
 	for _, p := range f.peers {
-		ps = append(ps, p)
+		if p != except {
+			ps = append(ps, p)
+		}
 	}
 	f.mu.Unlock()
 	for _, p := range ps {
-		p.enqueue(b)
+		p.enqueue(m)
 	}
 }
 

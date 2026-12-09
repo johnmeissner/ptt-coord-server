@@ -49,7 +49,7 @@ const (
 const (
 	fHello    = 0x01
 	fPeers    = 0x02
-	fSnapshot = 0x03
+	fTableReq = 0x07 // "send me your presence table" (after losing a link)
 	fJoin     = 0x04
 	fLeave    = 0x05
 	fFrame    = 0x06

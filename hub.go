@@ -25,7 +25,7 @@ type Hub struct {
 type Net struct {
 	id        ID16
 	clients   map[ID16]*Client
-	remote    map[ID16]*FedPeer // node -> federated server it's connected to
+	remote    map[ID16]*remote  // node -> where it's connected (through which federated server)
 	announces map[ID16]cached   // latest announce per node (opaque, encrypted)
 	stored    map[ID16][]cached // messages waiting for offline nodes
 }
@@ -41,6 +41,7 @@ type Client struct {
 	net      *Net
 	node     ID16
 	tags     map[ID16]bool
+	seq      uint64 // presence version (see presence.go)
 	send     chan []byte
 	replaced bool
 }
@@ -48,13 +49,14 @@ type Client struct {
 func NewHub(cfg *Config) *Hub {
 	h := &Hub{cfg: cfg, nets: map[ID16]*Net{}, seen: map[PID]time.Time{}}
 	go h.janitor()
+	go h.presenceLoop()
 	return h
 }
 
 func (h *Hub) netLocked(id ID16) *Net {
 	n := h.nets[id]
 	if n == nil {
-		n = &Net{id: id, clients: map[ID16]*Client{}, remote: map[ID16]*FedPeer{},
+		n = &Net{id: id, clients: map[ID16]*Client{}, remote: map[ID16]*remote{},
 			announces: map[ID16]cached{}, stored: map[ID16][]cached{}}
 		h.nets[id] = n
 	}
@@ -229,6 +231,8 @@ func (h *Hub) register(c *Client, netID ID16) {
 		go old.ws.Close()
 	}
 	n.clients[c.node] = c
+	c.seq = nowSeq()
+	seq := c.seq
 
 	welcome := []byte{sWelcome}
 	welcome = appendStr8(welcome, h.cfg.ServerID)
@@ -272,7 +276,7 @@ func (h *Hub) register(c *Client, netID ID16) {
 	}
 	h.mu.Unlock()
 	if h.fed != nil {
-		h.fed.broadcastPresence(fJoin, netID, c.node)
+		h.fed.sendAll(presenceMsg(fJoin, h.cfg.ServerID, seq, netID, c.node), nil)
 	}
 	log.Printf("net %s: %s connected (%d local)", short(netID), short(c.node), len(n.clients))
 }
@@ -292,7 +296,7 @@ func (h *Hub) unregister(c *Client) {
 	}
 	h.mu.Unlock()
 	if gone && h.fed != nil {
-		h.fed.broadcastPresence(fLeave, n.id, c.node)
+		h.fed.sendAll(presenceMsg(fLeave, h.cfg.ServerID, nowSeq(), n.id, c.node), nil)
 	}
 	if gone {
 		log.Printf("net %s: %s disconnected", short(n.id), short(c.node))
@@ -361,9 +365,9 @@ func (h *Hub) route(frame []byte, fromC *Client, fromF *FedPeer, netID ID16) {
 			if c != fromC {
 				c.enqueue(frameMsg(frame))
 			}
-		} else if p := n.remote[hd.dst]; p != nil {
-			if p != fromF {
-				fedTargets = append(fedTargets, p)
+		} else if e := n.remote[hd.dst]; e != nil {
+			if e.peer != fromF {
+				fedTargets = append(fedTargets, e.peer)
 			}
 		} else if hd.flags&flagStore != 0 && fromF == nil {
 			list := append(n.stored[hd.dst], cached{frame: frame, at: time.Now()})
@@ -383,71 +387,6 @@ func (h *Hub) route(frame []byte, fromC *Client, fromF *FedPeer, netID ID16) {
 	for _, p := range fedTargets {
 		p.sendFrame(netID, frame)
 	}
-}
-
-// remoteJoin records that a node is connected to a federated server, and hands over any
-// messages stored here for it.
-func (h *Hub) remoteJoin(p *FedPeer, netID ID16, node ID16) {
-	h.mu.Lock()
-	n := h.netLocked(netID)
-	_, wasKnown := n.remote[node]
-	n.remote[node] = p
-	stored := n.stored[node]
-	delete(n.stored, node)
-	if !wasKnown && n.clients[node] == nil {
-		for _, c := range n.clients {
-			c.enqueue(append([]byte{sJoined}, node[:]...))
-		}
-	}
-	h.mu.Unlock()
-	for _, m := range stored {
-		p.sendFrame(netID, m.frame)
-	}
-}
-
-func (h *Hub) remoteLeave(p *FedPeer, netID ID16, node ID16) {
-	h.mu.Lock()
-	n := h.netLocked(netID)
-	if n.remote[node] == p {
-		delete(n.remote, node)
-		if n.clients[node] == nil {
-			for _, c := range n.clients {
-				c.enqueue(append([]byte{sLeft}, node[:]...))
-			}
-		}
-	}
-	h.mu.Unlock()
-}
-
-// dropPeer forgets every node that was reachable through a federated server that went away.
-func (h *Hub) dropPeer(p *FedPeer) {
-	h.mu.Lock()
-	for _, n := range h.nets {
-		for node, q := range n.remote {
-			if q == p {
-				delete(n.remote, node)
-				if n.clients[node] == nil {
-					for _, c := range n.clients {
-						c.enqueue(append([]byte{sLeft}, node[:]...))
-					}
-				}
-			}
-		}
-	}
-	h.mu.Unlock()
-}
-
-// localSnapshot lists the nodes connected here, per network, for a new federation link.
-func (h *Hub) localSnapshot() map[ID16][]ID16 {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	out := map[ID16][]ID16{}
-	for id, n := range h.nets {
-		for node := range n.clients {
-			out[id] = append(out[id], node)
-		}
-	}
-	return out
 }
 
 // announcesFor returns cached announces, so a newly federated server learns about offline nodes.

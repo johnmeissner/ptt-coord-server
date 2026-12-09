@@ -100,7 +100,7 @@ set `pull_policy: never`.
 | `SERVER_ID` | hostname | Unique name in the federation. |
 | `PUBLIC_URL` | – | `https://name:8443` other servers and phones use to reach this one. |
 | `FED_SECRET` | – | Shared by all federated servers. Empty = standalone. |
-| `FED_PEERS` | – | Other servers' URLs (comma separated). One is enough; the rest is learned. |
+| `FED_PEERS` | – | Servers to link with, comma separated (quotes, spaces, semicolons and newlines also work). One reachable server is enough, but list several in case one is down; the same list can be used on every server (a server skips itself). Unreachable ones are retried. |
 | `FED_INSECURE` | `false` | Accept self-signed certificates on federation links. |
 | `FED_LISTEN` | – | Serve federation on this separate plain-HTTP address (e.g. `:8444`) instead of `LISTEN`, for a private network like NetBird. `/v1/fed` is then not served on `LISTEN`. |
 | `FED_ALLOW_NETS` | `100.64.0.0/10` with `FED_LISTEN`, else any | Federate only with addresses in these networks, both directions. `none` = no restriction. |
@@ -115,6 +115,15 @@ set `pull_policy: never`.
 
 Endpoints: `/v1/ws` (phones), `/v1/fed` (servers), `/v1/ping` (latency probe), `/healthz`,
 `/v1/stats` (counts only).
+
+## Federation when not every server reaches every other
+
+Servers link with every server they can reach (from `FED_PEERS` and by gossip). Where two
+servers can't reach each other, they still share phones through any server both reach: talkgroup
+audio, presence, and private calls and messages pass through it. Presence is refreshed every
+2 minutes and forgotten after 5 minutes without a refresh, so a lost server or link clears
+itself; when a link drops, the server asks the others which phones are still reachable another
+way. Each server's log and `/v1/stats` show which servers it is linked with.
 
 ## Federation example
 

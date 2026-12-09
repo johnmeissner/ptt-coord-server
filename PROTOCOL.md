@@ -151,10 +151,20 @@ recipient turns up elsewhere, and gossip each other's federation URLs. So config
 is enough; the server mesh fills itself in. Phones receive the federated servers' public URLs
 and use them as fallbacks.
 
-Hello (v2, both directions, first message): `0x01` id(str8) fedUrl(str8) publicUrl(str8) ts(8)
-nonce(16) mac(32), with mac = HMAC-SHA256(FED_SECRET, "PTTFED2"‖id‖0‖fedUrl‖0‖publicUrl‖ts‖nonce)
+Hello (v3, both directions, first message): `0x01` id(str8) fedUrl(str8) publicUrl(str8) ts(8)
+nonce(16) mac(32), with mac = HMAC-SHA256(FED_SECRET, "PTTFED3"‖id‖0‖fedUrl‖0‖publicUrl‖ts‖nonce)
 and |now − ts| ≤ 300 s. One link per pair of servers: a server reached under a second URL is
 recognised by its ID and not dialed again, and an established link is never replaced.
+
+Presence is carried hop by hop, so servers that aren't linked directly still learn each other's
+phones and route unicast frames through a server both reach. `0x04` JOIN / `0x05` LEAVE:
+origin(str8) seq(8) netId(16) nodeId(16), where origin is the server the phone is connected to
+and seq its UnixNano timestamp. A server applies a JOIN only if seq is newer than its entry, and a
+LEAVE only if it comes from the entry's origin, and passes on only what it applied. Origins
+refresh their entries every 2 min; entries older than 5 min expire. On a new link a server sends
+its whole table except entries learned from that link (split horizon); `0x07` TABLE REQUEST asks
+for it again after a link drops. `0x02` PEERS gossips federation URLs; `0x06` FRAME carries
+netId(16) + frame.
 
 With `FED_LISTEN`, federation runs on its own listener inside a private network (NetBird) and
 `FED_ALLOW_NETS` restricts both incoming links and outgoing dials to that network.

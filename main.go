@@ -46,6 +46,7 @@ type Config struct {
 	StoreMax     int
 	AnnounceTTL  time.Duration
 	Verbose      bool
+	fedDeny      map[string]bool // tests: server IDs to refuse links with
 }
 
 func env(k, def string) string {
@@ -70,10 +71,15 @@ func envDur(k string, def time.Duration) time.Duration {
 	return d
 }
 
+// splitList splits a list given as one env value: separated by commas, semicolons, spaces or
+// newlines, optionally wrapped in quotes or brackets (FED_PEERS="a, b" or ["a","b"]).
 func splitList(s string) []string {
 	var out []string
-	for _, p := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ';' || r == ' ' || r == '\n' }) {
-		if p = strings.TrimSpace(p); p != "" {
+	sep := func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\n' || r == '\r' || r == '\t'
+	}
+	for _, p := range strings.FieldsFunc(s, sep) {
+		if p = strings.Trim(strings.TrimSpace(p), "\"'`[]"); p != "" {
 			out = append(out, p)
 		}
 	}
